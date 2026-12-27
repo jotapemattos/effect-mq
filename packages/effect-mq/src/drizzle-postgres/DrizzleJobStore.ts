@@ -20,7 +20,7 @@ import * as JobStore from "../JobStore.ts"
 import { type PgClient, PgTypes } from "@effect/sql-pg"
 import { asc, eq, getTableColumns, type SQL, sql } from "drizzle-orm"
 import * as PgDrizzle from "drizzle-orm/effect-postgres"
-import { getTableConfig } from "drizzle-orm/pg-core"
+import { type AnyPgColumn, getTableConfig } from "drizzle-orm/pg-core"
 import { Cause, Clock, type Context, Deferred, Duration, Effect, Layer, Option, Predicate, Queue, Result, type Scope } from "effect"
 import type {
   MqDedupeTable,
@@ -33,6 +33,15 @@ import type {
 } from "./schema.ts"
 
 const { JobId } = JobStore
+
+// `${table.column}` renders as "table"."column", which Postgres rejects where a
+// statement names the column it writes: INSERT lists, SET targets, and ON
+// CONFLICT targets. The same goes for columns behind an alias or EXCLUDED.
+// These render the bare column name from the table instead.
+const col = (column: AnyPgColumn) => sql.identifier(column.name)
+const columns = (...list: ReadonlyArray<AnyPgColumn>) => sql.join(list.map(col), sql`, `)
+const excluded = (column: AnyPgColumn) => sql`EXCLUDED.${col(column)}`
+
 const textArray = (values: ReadonlyArray<string>) => Result.getOrThrow(PgTypes.array(values, PgTypes.OID.text))
 
 /**
@@ -516,7 +525,7 @@ export const make = (
     const nowDate = Effect.map(Clock.currentTimeMillis, (ms) => new Date(ms))
 
     // quote_ident handles quoted/mixed-case table names safely.
-    const seqExpr = sql`nextval(pg_get_serial_sequence(quote_ident(${jobsName}), 'seq'))`
+    const seqExpr = sql`nextval(pg_get_serial_sequence(quote_ident(${jobsName}), ${jobs.seq.name}))`
 
     const insertAttempt = (
       tx: Pick<Db, "execute">,
@@ -527,7 +536,12 @@ export const make = (
       exit: JobStore.AttemptRecord["exit"]
     ) =>
       tx.execute(sql`
-        INSERT INTO ${attempts} (job_id, attempt, outcome, started_at, finished_at, exit)
+        INSERT INTO ${attempts} (${
+          columns(
+            attempts.jobId, attempts.attempt, attempts.outcome, attempts.startedAt, attempts.finishedAt,
+            attempts.exit
+          )
+        })
         SELECT ${jobId}, COALESCE(MAX(${attempts.attempt}), 0) + 1, ${outcome}, ${startedAt}, ${finishedAt},
                ${exit === undefined ? null : JSON.stringify(exit)}::jsonb
         FROM ${attempts} WHERE ${attempts.jobId} = ${jobId}
@@ -629,8 +643,13 @@ export const make = (
             ? sql`${generated}`
             : sql`'j-' || ${seqExpr}::text`
           const rows = rowsOf(yield* exec.execute<{ id: string }>(sql`
-            INSERT INTO ${jobs} (id, name, queue, state, priority, payload, metadata,
-              attempts_max, backoff, keep, timeout_ms, dedupe_key, trace, parent, run_at, enqueued_at${extraColumnNames})
+            INSERT INTO ${jobs} (${
+              columns(
+                jobs.id, jobs.name, jobs.queue, jobs.state, jobs.priority, jobs.payload, jobs.metadata,
+                jobs.attemptsMax, jobs.backoff, jobs.keep, jobs.timeoutMs, jobs.dedupeKey, jobs.trace,
+                jobs.parent, jobs.runAt, jobs.enqueuedAt
+              )
+            }${extraColumnNames})
             VALUES (${idExpr}, ${request.name}, ${request.queue}, ${state}, ${request.priority},
               ${JSON.stringify(request.payload ?? null)}::jsonb, ${JSON.stringify(request.metadata)}::jsonb,
               ${request.attemptsMax},
@@ -640,7 +659,7 @@ export const make = (
               ${request.trace === undefined ? null : JSON.stringify(request.trace)}::jsonb,
               ${request.parent === undefined ? null : JSON.stringify(request.parent)}::jsonb,
               ${runAt}, ${now}${extraColumnValues(request)})
-            ON CONFLICT (id) DO NOTHING
+            ON CONFLICT (${columns(jobs.id)}) DO NOTHING
             RETURNING ${jobs.id} AS id
           `).pipe(Effect.mapError(storeError("enqueue failed"))))
           const inserted = rows[0]
@@ -679,9 +698,10 @@ export const make = (
           // always takes the row lock: a fresh placeholder (job_id = '')
           // reads as "no entry" and falls through to the insert below.
           const rows = rowsOf(yield* tx.execute<{ jobId: string; windowExpiresAt: Date | null }>(sql`
-            INSERT INTO ${dedupe} (name, key, job_id, window_expires_at)
+            INSERT INTO ${dedupe} (${columns(dedupe.name, dedupe.key, dedupe.jobId, dedupe.windowExpiresAt)})
             VALUES (${request.name}, ${policy.key}, '', NULL)
-            ON CONFLICT (name, key) DO UPDATE SET name = EXCLUDED.name
+            ON CONFLICT (${columns(dedupe.name, dedupe.key)}) DO UPDATE SET
+              ${col(dedupe.name)} = ${excluded(dedupe.name)}
             RETURNING ${dedupe.jobId} AS "jobId", ${dedupe.windowExpiresAt} AS "windowExpiresAt"
           `))
           const entry = rows[0]
@@ -698,7 +718,7 @@ export const make = (
               entry.windowExpiresAt.getTime() > now.getTime()
             const bumpWindow = policy.extend && policy.ttlMs !== undefined
               ? tx.execute(sql`
-                UPDATE ${dedupe} SET window_expires_at = ${new Date(now.getTime() + policy.ttlMs)}
+                UPDATE ${dedupe} SET ${col(dedupe.windowExpiresAt)} = ${new Date(now.getTime() + policy.ttlMs)}
                 WHERE ${dedupe.name} = ${request.name} AND ${dedupe.key} = ${policy.key}
               `).pipe(Effect.asVoid)
               : Effect.void
@@ -708,15 +728,15 @@ export const make = (
             if (policy.replace && keyedState === "delayed") {
               const replaced = rowsOf(yield* tx.execute<{ id: string; queue: string }>(sql`
                 UPDATE ${jobs} SET
-                  payload = ${JSON.stringify(request.payload ?? null)}::jsonb,
-                  metadata = ${JSON.stringify(request.metadata)}::jsonb,
-                  priority = ${request.priority},
-                  attempts_max = ${request.attemptsMax},
-                  backoff = ${request.backoff === undefined ? null : JSON.stringify(request.backoff)}::jsonb,
-                  keep = ${request.keep === undefined ? null : JSON.stringify(request.keep)}::jsonb,
-                  timeout_ms = ${request.timeoutMs ?? null},
-                  trace = ${request.trace === undefined ? null : JSON.stringify(request.trace)}::jsonb,
-                  run_at = ${new Date(now.getTime() + Math.max(0, request.delayMs))}${extraColumnAssignments(request)}
+                  ${col(jobs.payload)} = ${JSON.stringify(request.payload ?? null)}::jsonb,
+                  ${col(jobs.metadata)} = ${JSON.stringify(request.metadata)}::jsonb,
+                  ${col(jobs.priority)} = ${request.priority},
+                  ${col(jobs.attemptsMax)} = ${request.attemptsMax},
+                  ${col(jobs.backoff)} = ${request.backoff === undefined ? null : JSON.stringify(request.backoff)}::jsonb,
+                  ${col(jobs.keep)} = ${request.keep === undefined ? null : JSON.stringify(request.keep)}::jsonb,
+                  ${col(jobs.timeoutMs)} = ${request.timeoutMs ?? null},
+                  ${col(jobs.trace)} = ${request.trace === undefined ? null : JSON.stringify(request.trace)}::jsonb,
+                  ${col(jobs.runAt)} = ${new Date(now.getTime() + Math.max(0, request.delayMs))}${extraColumnAssignments(request)}
                 WHERE ${jobs.id} = ${entry.jobId} AND ${jobs.state} = 'delayed'
                 RETURNING ${jobs.id} AS id, ${jobs.queue} AS "queue"
               `))
@@ -725,7 +745,7 @@ export const make = (
                 // outlive the chain it is deduplicating).
                 if (policy.ttlMs !== undefined) {
                   yield* tx.execute(sql`
-                    UPDATE ${dedupe} SET window_expires_at = ${new Date(now.getTime() + policy.ttlMs)}
+                    UPDATE ${dedupe} SET ${col(dedupe.windowExpiresAt)} = ${new Date(now.getTime() + policy.ttlMs)}
                     WHERE ${dedupe.name} = ${request.name} AND ${dedupe.key} = ${policy.key}
                   `)
                 }
@@ -754,11 +774,12 @@ export const make = (
           const result = yield* insertJob(tx, request, now)
           if (!result.duplicate) {
             yield* tx.execute(sql`
-              INSERT INTO ${dedupe} (name, key, job_id, window_expires_at)
+              INSERT INTO ${dedupe} (${columns(dedupe.name, dedupe.key, dedupe.jobId, dedupe.windowExpiresAt)})
               VALUES (${request.name}, ${policy.key}, ${result.id},
                 ${policy.ttlMs === undefined ? null : new Date(now.getTime() + policy.ttlMs)})
-              ON CONFLICT (name, key) DO UPDATE SET
-                job_id = EXCLUDED.job_id, window_expires_at = EXCLUDED.window_expires_at
+              ON CONFLICT (${columns(dedupe.name, dedupe.key)}) DO UPDATE SET
+                ${col(dedupe.jobId)} = ${excluded(dedupe.jobId)},
+                ${col(dedupe.windowExpiresAt)} = ${excluded(dedupe.windowExpiresAt)}
             `)
           }
           return { ...result, wake: !result.duplicate }
@@ -809,7 +830,7 @@ export const make = (
       parent === null || parent === undefined
         ? Effect.void
         : exec.execute(sql`
-          INSERT INTO ${flowOutbox} (flow_name, parent_store_key, report)
+          INSERT INTO ${flowOutbox} (${columns(flowOutbox.flowName, flowOutbox.parentStoreKey, flowOutbox.report)})
           VALUES (${parent.flowName}, ${parent.parentStoreKey}, ${
           JSON.stringify({
             flowId: parent.flowId,
@@ -827,7 +848,7 @@ export const make = (
     // the parent's `cancelled` counter in the same statement.
     const cancelPendingChildren = (flowId: string) =>
       sql`
-        UPDATE ${flowChildren} SET status = 'cancelled', cascaded = FALSE
+        UPDATE ${flowChildren} SET ${col(flowChildren.status)} = 'cancelled', ${col(flowChildren.cascaded)} = FALSE
         WHERE ${flowChildren.flowId} = ${flowId} AND ${flowChildren.status} = 'pending'
         RETURNING 1
       `
@@ -865,10 +886,12 @@ export const make = (
             }
           >(sql`
             UPDATE ${jobs} SET
-              state = CASE WHEN ${jobs.state} IN ('waiting', 'delayed', 'waiting-children') THEN 'cancelled' ELSE ${jobs.state} END,
-              finished_at = CASE WHEN ${jobs.state} IN ('waiting', 'delayed', 'waiting-children') THEN ${now}::timestamptz ELSE ${jobs.finishedAt} END,
-              flow_pending = CASE WHEN ${jobs.state} = 'waiting-children' THEN 0 ELSE ${jobs.flowPending} END,
-              cancel_requested = CASE WHEN ${jobs.state} = 'active' THEN TRUE ELSE ${jobs.cancelRequested} END
+              ${col(jobs.state)} = CASE WHEN ${jobs.state} IN ('waiting', 'delayed', 'waiting-children')
+                THEN 'cancelled' ELSE ${jobs.state} END,
+              ${col(jobs.finishedAt)} = CASE WHEN ${jobs.state} IN ('waiting', 'delayed', 'waiting-children')
+                THEN ${now}::timestamptz ELSE ${jobs.finishedAt} END,
+              ${col(jobs.flowPending)} = CASE WHEN ${jobs.state} = 'waiting-children' THEN 0 ELSE ${jobs.flowPending} END,
+              ${col(jobs.cancelRequested)} = CASE WHEN ${jobs.state} = 'active' THEN TRUE ELSE ${jobs.cancelRequested} END
             WHERE ${jobs.id} = ${id} AND ${jobs.state} IN ('waiting', 'delayed', 'active', 'waiting-children')
             RETURNING ${jobs.id} AS id, ${jobs.state} AS state,
               ${jobs.processedAt} AS "processedAt", ${jobs.name} AS "name", ${jobs.keep} AS "keep",
@@ -898,7 +921,7 @@ export const make = (
               // the `cancelled` counter.
               yield* tx.execute(sql`
                 WITH marked AS (${cancelPendingChildren(id)})
-                UPDATE ${jobs} SET flow_cancelled = ${jobs.flowCancelled} + ${preMarked}::int
+                UPDATE ${jobs} SET ${col(jobs.flowCancelled)} = ${jobs.flowCancelled} + ${preMarked}::int
                   + (SELECT count(*)::int FROM marked)
                 WHERE ${jobs.id} = ${id}
               `)
@@ -1020,10 +1043,15 @@ export const make = (
                 ${new Date(now.getTime() + Math.max(0, request.delayMs))}, ${now}${extraColumnValues(request)})`
             )
             const rows = rowsOf(yield* db.execute<{ id: string }>(sql`
-              INSERT INTO ${jobs} (id, name, queue, state, priority, payload, metadata,
-                attempts_max, backoff, keep, timeout_ms, dedupe_key, trace, parent, run_at, enqueued_at${extraColumnNames})
+              INSERT INTO ${jobs} (${
+                columns(
+                  jobs.id, jobs.name, jobs.queue, jobs.state, jobs.priority, jobs.payload, jobs.metadata,
+                  jobs.attemptsMax, jobs.backoff, jobs.keep, jobs.timeoutMs, jobs.dedupeKey, jobs.trace,
+                  jobs.parent, jobs.runAt, jobs.enqueuedAt
+                )
+              }${extraColumnNames})
               VALUES ${sql.join(values, sql`, `)}
-              ON CONFLICT (id) DO NOTHING
+              ON CONFLICT (${columns(jobs.id)}) DO NOTHING
               RETURNING ${jobs.id} AS id
             `).pipe(Effect.mapError(storeError("enqueueMany failed"))))
             const inserted = new Set(rows.map((row) => row.id))
@@ -1096,7 +1124,7 @@ export const make = (
                 failedReason: string | null
               }
             >(sql`
-              UPDATE ${jobs} SET lock_token = NULL, lock_expires_at = NULL
+              UPDATE ${jobs} SET ${col(jobs.lockToken)} = NULL, ${col(jobs.lockExpiresAt)} = NULL
               WHERE ${jobs.id} = ${id} AND ${jobs.state} = 'active' AND ${jobs.lockToken} = ${token}
               RETURNING ${jobs.processedAt} AS "processedAt", ${jobs.name} AS "name",
                 ${jobs.keep} AS "keep", ${jobs.dedupeKey} AS "dedupeKey", ${jobs.queue} AS "queue",
@@ -1112,8 +1140,10 @@ export const make = (
             if (row.flowPending === null || row.flowPending === undefined) {
               pending = outcome.children.length
               yield* tx.execute(sql`
-                UPDATE ${jobs} SET flow_fail_fast = ${outcome.failFast}, flow_pending = ${pending},
-                  flow_completed = 0, flow_failed = 0, flow_cancelled = 0
+                UPDATE ${jobs} SET
+                  ${col(jobs.flowFailFast)} = ${outcome.failFast},
+                  ${col(jobs.flowPending)} = ${pending},
+                  ${col(jobs.flowCompleted)} = 0, ${col(jobs.flowFailed)} = 0, ${col(jobs.flowCancelled)} = 0
                 WHERE ${jobs.id} = ${id}
               `)
               // Chunked multi-row VALUES, like enqueueMany's insertBatch.
@@ -1124,8 +1154,13 @@ export const make = (
                     ${JSON.stringify(child.request)}::jsonb, 'pending', NULL, NULL, FALSE, ${now})`
                 )
                 yield* tx.execute(sql`
-                  INSERT INTO ${flowChildren} (flow_id, child_key, name, store_key, spec,
-                    status, exit, failed_reason, cascaded, pending_since)
+                  INSERT INTO ${flowChildren} (${
+                    columns(
+                      flowChildren.flowId, flowChildren.childKey, flowChildren.name, flowChildren.storeKey,
+                      flowChildren.spec, flowChildren.status, flowChildren.exit, flowChildren.failedReason,
+                      flowChildren.cascaded, flowChildren.pendingSince
+                    )
+                  })
                   VALUES ${sql.join(values, sql`, `)}
                 `)
               }
@@ -1141,9 +1176,9 @@ export const make = (
               // cascades (mostly no-op cancels for never-enqueued children).
               yield* tx.execute(sql`
                 WITH marked AS (${cancelPendingChildren(id)})
-                UPDATE ${jobs} SET state = 'cancelled', finished_at = ${now},
-                  cancel_requested = FALSE, flow_pending = 0,
-                  flow_cancelled = ${jobs.flowCancelled} + (SELECT count(*)::int FROM marked)
+                UPDATE ${jobs} SET ${col(jobs.state)} = 'cancelled', ${col(jobs.finishedAt)} = ${now},
+                  ${col(jobs.cancelRequested)} = FALSE, ${col(jobs.flowPending)} = 0,
+                  ${col(jobs.flowCancelled)} = ${jobs.flowCancelled} + (SELECT count(*)::int FROM marked)
                 WHERE ${jobs.id} = ${id}
               `)
               yield* insertAttempt(tx, id, "cancelled", row.processedAt, now, undefined)
@@ -1155,13 +1190,16 @@ export const make = (
             }
             if (pending > 0) {
               yield* tx.execute(sql`
-                UPDATE ${jobs} SET state = 'waiting-children' WHERE ${jobs.id} = ${id}
+                UPDATE ${jobs} SET ${col(jobs.state)} = 'waiting-children' WHERE ${jobs.id} = ${id}
               `)
               return undefined
             }
             // Empty (or fully recorded) manifest: straight to runnable collect.
             yield* tx.execute(sql`
-              UPDATE ${jobs} SET state = 'waiting', run_at = ${now}, seq = ${seqExpr}
+              UPDATE ${jobs} SET
+                ${col(jobs.state)} = 'waiting',
+                ${col(jobs.runAt)} = ${now},
+                ${col(jobs.seq)} = ${seqExpr}
               WHERE ${jobs.id} = ${id}
             `)
             return JobStore.QueueName(row.queue)
@@ -1224,7 +1262,7 @@ export const make = (
             // Promote due delayed jobs first (separate statement: CTEs share
             // a snapshot, so an UPDATE CTE would be invisible to the claim).
             yield* tx.execute(sql`
-              UPDATE ${jobs} SET state = 'waiting'
+              UPDATE ${jobs} SET ${col(jobs.state)} = 'waiting'
               WHERE ${jobs.queue} = ${claimOptions.queue} AND ${jobs.state} = 'delayed'
                 AND ${jobs.runAt} <= ${now}
             `)
@@ -1242,9 +1280,9 @@ export const make = (
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
               )
-              UPDATE ${jobs} SET state = 'active', lock_token = ${claimOptions.token},
-                lock_expires_at = ${new Date(now.getTime() + claimOptions.lockDurationMs)},
-                processed_at = ${now}
+              UPDATE ${jobs} SET ${col(jobs.state)} = 'active', ${col(jobs.lockToken)} = ${claimOptions.token},
+                ${col(jobs.lockExpiresAt)} = ${new Date(now.getTime() + claimOptions.lockDurationMs)},
+                ${col(jobs.processedAt)} = ${now}
               FROM candidate WHERE ${jobs.id} = candidate.id
               RETURNING ${jobs.id} AS "id", ${jobs.name} AS "name", ${jobs.queue} AS "queue",
                 ${jobs.state} AS "state", ${jobs.priority} AS "priority", ${jobs.seq} AS "seq",
@@ -1291,20 +1329,28 @@ export const make = (
           Effect.gen(function*() {
             const now = yield* nowDate
             const update = outcome._tag === "Complete"
-              ? sql`state = 'completed', cancel_requested = FALSE, exit = ${JSON.stringify(outcome.exit ?? null)}::jsonb, finished_at = ${now}`
+              ? sql`${col(jobs.state)} = 'completed',
+                  ${col(jobs.cancelRequested)} = FALSE,
+                  ${col(jobs.exit)} = ${JSON.stringify(outcome.exit ?? null)}::jsonb,
+                  ${col(jobs.finishedAt)} = ${now}`
               : outcome._tag === "Fail"
-              ? sql`state = 'failed', cancel_requested = FALSE, exit = ${JSON.stringify(outcome.exit ?? null)}::jsonb, finished_at = ${now}`
+              ? sql`${col(jobs.state)} = 'failed',
+                  ${col(jobs.cancelRequested)} = FALSE,
+                  ${col(jobs.exit)} = ${JSON.stringify(outcome.exit ?? null)}::jsonb,
+                  ${col(jobs.finishedAt)} = ${now}`
               : outcome._tag === "Cancelled"
-              ? sql`state = 'cancelled', cancel_requested = FALSE, finished_at = ${now}`
+              ? sql`${col(jobs.state)} = 'cancelled',
+                  ${col(jobs.cancelRequested)} = FALSE,
+                  ${col(jobs.finishedAt)} = ${now}`
               // A cancel that raced this natural failure wins over revival
               // (mirrors release/recoverStalled).
-              : sql`state = CASE WHEN ${jobs.cancelRequested} THEN 'cancelled'
+              : sql`${col(jobs.state)} = CASE WHEN ${jobs.cancelRequested} THEN 'cancelled'
                     ELSE ${outcome.delayMs > 0 ? "delayed" : "waiting"} END,
-                  finished_at = CASE WHEN ${jobs.cancelRequested} THEN ${now}::timestamptz ELSE NULL END,
-                  run_at = CASE WHEN ${jobs.cancelRequested} THEN ${jobs.runAt}
+                  ${col(jobs.finishedAt)} = CASE WHEN ${jobs.cancelRequested} THEN ${now}::timestamptz ELSE NULL END,
+                  ${col(jobs.runAt)} = CASE WHEN ${jobs.cancelRequested} THEN ${jobs.runAt}
                     ELSE ${new Date(now.getTime() + Math.max(0, outcome.delayMs))}::timestamptz END,
-                  seq = CASE WHEN ${jobs.cancelRequested} THEN ${jobs.seq} ELSE ${seqExpr} END,
-                  cancel_requested = FALSE`
+                  ${col(jobs.seq)} = CASE WHEN ${jobs.cancelRequested} THEN ${jobs.seq} ELSE ${seqExpr} END,
+                  ${col(jobs.cancelRequested)} = FALSE`
             const rows = rowsOf(yield* tx.execute<
               {
                 processedAt: Date | null
@@ -1319,7 +1365,9 @@ export const make = (
               }
             >(sql`
               UPDATE ${jobs} SET ${update},
-                attempts_made = ${jobs.attemptsMade} + 1, lock_token = NULL, lock_expires_at = NULL
+                ${col(jobs.attemptsMade)} = ${jobs.attemptsMade} + 1,
+                ${col(jobs.lockToken)} = NULL,
+                ${col(jobs.lockExpiresAt)} = NULL
               WHERE ${jobs.id} = ${id} AND ${jobs.state} = 'active' AND ${jobs.lockToken} = ${token}
               RETURNING ${jobs.processedAt} AS "processedAt", ${jobs.name} AS "name",
                 ${jobs.state} AS "state", ${jobs.keep} AS "keep", ${jobs.dedupeKey} AS "dedupeKey",
@@ -1397,10 +1445,10 @@ export const make = (
                 }
               >(sql`
                 UPDATE ${jobs} SET
-                  state = CASE WHEN ${jobs.cancelRequested} THEN 'cancelled' ELSE 'waiting' END,
-                  finished_at = CASE WHEN ${jobs.cancelRequested} THEN ${now}::timestamptz ELSE NULL END,
-                  cancel_requested = FALSE,
-                  lock_token = NULL, lock_expires_at = NULL
+                  ${col(jobs.state)} = CASE WHEN ${jobs.cancelRequested} THEN 'cancelled' ELSE 'waiting' END,
+                  ${col(jobs.finishedAt)} = CASE WHEN ${jobs.cancelRequested} THEN ${now}::timestamptz ELSE NULL END,
+                  ${col(jobs.cancelRequested)} = FALSE,
+                  ${col(jobs.lockToken)} = NULL, ${col(jobs.lockExpiresAt)} = NULL
                 WHERE ${jobs.id} = ${id} AND ${jobs.state} = 'active' AND ${jobs.lockToken} = ${token}
                 RETURNING ${jobs.id} AS id, (${jobs.state} = 'cancelled') AS cancelled,
                   ${jobs.processedAt} AS "processedAt", ${jobs.name} AS "name", ${jobs.keep} AS "keep",
@@ -1443,7 +1491,7 @@ export const make = (
               JOIN unnest(${sql.param(locks.map((lock) => lock.token))}::text[]) WITH ORDINALITY AS toks(token, ord) USING (ord)
             ),
             updated AS (
-              UPDATE ${jobs} SET lock_expires_at = ${new Date(now.getTime() + durationMs)}
+              UPDATE ${jobs} SET ${col(jobs.lockExpiresAt)} = ${new Date(now.getTime() + durationMs)}
               FROM input
               WHERE ${jobs.id} = input.job_id AND ${jobs.state} = 'active'
                 AND ${jobs.lockToken} = input.token AND ${jobs.cancelRequested} = FALSE
@@ -1485,21 +1533,21 @@ export const make = (
               }
             >(sql`
               UPDATE ${jobs} SET
-                stalled_count = CASE WHEN ${jobs.cancelRequested} THEN ${jobs.stalledCount}
+                ${col(jobs.stalledCount)} = CASE WHEN ${jobs.cancelRequested} THEN ${jobs.stalledCount}
                   ELSE ${jobs.stalledCount} + 1 END,
-                lock_token = NULL, lock_expires_at = NULL,
-                state = CASE
+                ${col(jobs.lockToken)} = NULL, ${col(jobs.lockExpiresAt)} = NULL,
+                ${col(jobs.state)} = CASE
                   WHEN ${jobs.cancelRequested} THEN 'cancelled'
                   WHEN ${jobs.stalledCount} + 1 > ${recoverOptions.maxStalledCount}::int THEN 'failed'
                   ELSE 'waiting' END,
-                finished_at = CASE
+                ${col(jobs.finishedAt)} = CASE
                   WHEN ${jobs.cancelRequested} OR ${jobs.stalledCount} + 1 > ${recoverOptions.maxStalledCount}::int
                   THEN ${now}::timestamptz ELSE NULL END,
-                failed_reason = CASE
+                ${col(jobs.failedReason)} = CASE
                   WHEN ${jobs.cancelRequested} THEN NULL
                   WHEN ${jobs.stalledCount} + 1 > ${recoverOptions.maxStalledCount}::int
                   THEN 'job stalled more than allowable limit' ELSE NULL END,
-                cancel_requested = FALSE
+                ${col(jobs.cancelRequested)} = FALSE
               WHERE ${jobs.state} = 'active' AND ${jobs.lockExpiresAt} <= ${now}::timestamptz
               RETURNING ${jobs.id} AS "id", ${jobs.state} AS "state", ${jobs.processedAt} AS "processedAt",
                 ${jobs.name} AS "name", ${jobs.keep} AS "keep", ${jobs.dedupeKey} AS "dedupeKey",
@@ -1657,10 +1705,17 @@ export const make = (
         Effect.gen(function*() {
           const now = yield* nowDate
           const rows = rowsOf(yield* db.execute<{ id: string; queue: string }>(sql`
-            UPDATE ${jobs} SET state = 'waiting', attempts_made = 0, stalled_count = 0,
-              cancel_requested = FALSE,
-              exit = NULL, failed_reason = NULL, finished_at = NULL, processed_at = NULL,
-              run_at = ${now}, seq = ${seqExpr}
+            UPDATE ${jobs} SET
+              ${col(jobs.state)} = 'waiting',
+              ${col(jobs.attemptsMade)} = 0,
+              ${col(jobs.stalledCount)} = 0,
+              ${col(jobs.cancelRequested)} = FALSE,
+              ${col(jobs.exit)} = NULL,
+              ${col(jobs.failedReason)} = NULL,
+              ${col(jobs.finishedAt)} = NULL,
+              ${col(jobs.processedAt)} = NULL,
+              ${col(jobs.runAt)} = ${now},
+              ${col(jobs.seq)} = ${seqExpr}
             WHERE ${jobs.id} = ${id} AND ${jobs.state} = 'failed'
             RETURNING ${jobs.id} AS id, ${jobs.queue} AS "queue"
           `).pipe(Effect.mapError(storeError("retry failed"))))
@@ -1698,7 +1753,7 @@ export const make = (
         Effect.gen(function*() {
           const now = yield* nowDate
           const rows = rowsOf(yield* db.execute<{ id: string; queue: string }>(sql`
-            UPDATE ${jobs} SET state = 'waiting', run_at = ${now}
+            UPDATE ${jobs} SET ${col(jobs.state)} = 'waiting', ${col(jobs.runAt)} = ${now}
             WHERE ${jobs.id} = ${id} AND ${jobs.state} = 'delayed'
             RETURNING ${jobs.id} AS id, ${jobs.queue} AS "queue"
           `).pipe(Effect.mapError(storeError("promote failed"))))
@@ -1717,8 +1772,8 @@ export const make = (
 
       pause: (queue) =>
         db.execute(sql`
-          INSERT INTO ${queues} (queue, paused) VALUES (${queue}, TRUE)
-          ON CONFLICT (queue) DO UPDATE SET paused = TRUE
+          INSERT INTO ${queues} (${columns(queues.queue, queues.paused)}) VALUES (${queue}, TRUE)
+          ON CONFLICT (${col(queues.queue)}) DO UPDATE SET ${col(queues.paused)} = TRUE
         `).pipe(
           Effect.mapError(storeError("pause failed")),
           Effect.asVoid
@@ -1726,7 +1781,7 @@ export const make = (
 
       resume: (queue) =>
         db.execute(sql`
-          UPDATE ${queues} SET paused = FALSE WHERE ${queues.queue} = ${queue}
+          UPDATE ${queues} SET ${col(queues.paused)} = FALSE WHERE ${queues.queue} = ${queue}
         `).pipe(
           Effect.mapError(storeError("resume failed")),
           Effect.andThen(wakeUp(queue))
@@ -1742,8 +1797,14 @@ export const make = (
 
       upsertSchedule: (schedule) =>
         db.execute(sql`
-          INSERT INTO ${schedules} (key, job_name, queue, cron, tz, every_ms, payload, metadata,
-            priority, attempts_max, backoff, keep, timeout_ms, group_name, next_run_at)
+          INSERT INTO ${schedules} (${
+            columns(
+              schedules.key, schedules.jobName, schedules.queue, schedules.cron, schedules.tz,
+              schedules.everyMs, schedules.payload, schedules.metadata, schedules.priority,
+              schedules.attemptsMax, schedules.backoff, schedules.keep, schedules.timeoutMs, schedules.group,
+              schedules.nextRunAt
+            )
+          })
           VALUES (${schedule.key}, ${schedule.jobName}, ${schedule.queue},
             ${schedule.cron ?? null}, ${schedule.tz ?? null}, ${schedule.everyMs ?? null},
             ${JSON.stringify(schedule.payload ?? null)}::jsonb, ${JSON.stringify(schedule.metadata)}::jsonb,
@@ -1751,19 +1812,26 @@ export const make = (
             ${schedule.backoff === undefined ? null : JSON.stringify(schedule.backoff)}::jsonb,
             ${schedule.keep === undefined ? null : JSON.stringify(schedule.keep)}::jsonb,
             ${schedule.timeoutMs ?? null}, ${schedule.group ?? null}, ${new Date(schedule.nextRunAt)})
-          ON CONFLICT (key) DO UPDATE SET
-            job_name = EXCLUDED.job_name, queue = EXCLUDED.queue, cron = EXCLUDED.cron,
-            tz = EXCLUDED.tz, every_ms = EXCLUDED.every_ms, payload = EXCLUDED.payload,
-            metadata = EXCLUDED.metadata, priority = EXCLUDED.priority,
-            attempts_max = EXCLUDED.attempts_max, backoff = EXCLUDED.backoff,
-            keep = EXCLUDED.keep, timeout_ms = EXCLUDED.timeout_ms,
-            group_name = EXCLUDED.group_name,
-            next_run_at = CASE
-              WHEN ${schedules.cron} IS NOT DISTINCT FROM EXCLUDED.cron
-                AND ${schedules.tz} IS NOT DISTINCT FROM EXCLUDED.tz
-                AND ${schedules.everyMs} IS NOT DISTINCT FROM EXCLUDED.every_ms
+          ON CONFLICT (${columns(schedules.key)}) DO UPDATE SET
+            ${col(schedules.jobName)} = ${excluded(schedules.jobName)},
+            ${col(schedules.queue)} = ${excluded(schedules.queue)},
+            ${col(schedules.cron)} = ${excluded(schedules.cron)},
+            ${col(schedules.tz)} = ${excluded(schedules.tz)},
+            ${col(schedules.everyMs)} = ${excluded(schedules.everyMs)},
+            ${col(schedules.payload)} = ${excluded(schedules.payload)},
+            ${col(schedules.metadata)} = ${excluded(schedules.metadata)},
+            ${col(schedules.priority)} = ${excluded(schedules.priority)},
+            ${col(schedules.attemptsMax)} = ${excluded(schedules.attemptsMax)},
+            ${col(schedules.backoff)} = ${excluded(schedules.backoff)},
+            ${col(schedules.keep)} = ${excluded(schedules.keep)},
+            ${col(schedules.timeoutMs)} = ${excluded(schedules.timeoutMs)},
+            ${col(schedules.group)} = ${excluded(schedules.group)},
+            ${col(schedules.nextRunAt)} = CASE
+              WHEN ${schedules.cron} IS NOT DISTINCT FROM ${excluded(schedules.cron)}
+                AND ${schedules.tz} IS NOT DISTINCT FROM ${excluded(schedules.tz)}
+                AND ${schedules.everyMs} IS NOT DISTINCT FROM ${excluded(schedules.everyMs)}
               THEN ${schedules.nextRunAt}
-              ELSE EXCLUDED.next_run_at END
+              ELSE ${excluded(schedules.nextRunAt)} END
         `).pipe(
           Effect.mapError(storeError("upsertSchedule failed")),
           Effect.andThen(wakeUp(schedule.queue))
@@ -1825,7 +1893,7 @@ export const make = (
 
       advanceSchedule: (key, expectedRunAt, nextRunAt) =>
         db.execute(sql`
-          UPDATE ${schedules} SET next_run_at = ${new Date(nextRunAt)}
+          UPDATE ${schedules} SET ${col(schedules.nextRunAt)} = ${new Date(nextRunAt)}
           WHERE ${schedules.key} = ${key} AND ${schedules.nextRunAt} = ${new Date(expectedRunAt)}
         `).pipe(
           Effect.mapError(storeError("advanceSchedule failed")),
@@ -1845,7 +1913,7 @@ export const make = (
           const fired = yield* db.transaction((tx) =>
             Effect.gen(function*() {
               const claimed = rowsOf(yield* tx.execute<{ key: string }>(sql`
-                UPDATE ${schedules} SET next_run_at = ${new Date(nextRunAt)}
+                UPDATE ${schedules} SET ${col(schedules.nextRunAt)} = ${new Date(nextRunAt)}
                 WHERE ${schedules.key} = ${key} AND ${schedules.nextRunAt} = ${new Date(expectedRunAt)}
                 RETURNING ${schedules.key} AS key
               `))
@@ -1898,8 +1966,11 @@ export const make = (
                     ${report.failedReason ?? null}::text)`
                 )
                 const appliedRows = rowsOf(yield* tx.execute<{ ord: number }>(sql`
-                  UPDATE ${flowChildren} SET status = v.outcome, exit = v.exit,
-                    failed_reason = v.failed_reason, cascaded = TRUE
+                  UPDATE ${flowChildren} SET
+                    ${col(flowChildren.status)} = v.outcome,
+                    ${col(flowChildren.exit)} = v.exit,
+                    ${col(flowChildren.failedReason)} = v.failed_reason,
+                    ${col(flowChildren.cascaded)} = TRUE
                   FROM (VALUES ${sql.join(values, sql`, `)})
                     AS v(ord, flow_id, child_key, outcome, exit, failed_reason)
                   WHERE ${flowChildren.flowId} = v.flow_id AND ${flowChildren.childKey} = v.child_key
@@ -1967,10 +2038,10 @@ export const make = (
                   }
                 >(sql`
                   UPDATE ${jobs} SET
-                    flow_pending = GREATEST(${jobs.flowPending} - ${touch.appliedCount}::int, 0),
-                    flow_completed = ${jobs.flowCompleted} + ${touch.completed}::int,
-                    flow_failed = ${jobs.flowFailed} + ${touch.failed}::int,
-                    flow_cancelled = ${jobs.flowCancelled} + ${touch.cancelled}::int
+                    ${col(jobs.flowPending)} = GREATEST(${jobs.flowPending} - ${touch.appliedCount}::int, 0),
+                    ${col(jobs.flowCompleted)} = ${jobs.flowCompleted} + ${touch.completed}::int,
+                    ${col(jobs.flowFailed)} = ${jobs.flowFailed} + ${touch.failed}::int,
+                    ${col(jobs.flowCancelled)} = ${jobs.flowCancelled} + ${touch.cancelled}::int
                   WHERE ${jobs.id} = ${flowId} AND ${jobs.flowPending} IS NOT NULL
                   RETURNING ${jobs.state} AS "state", ${jobs.flowPending} AS "flowPending",
                     ${jobs.flowFailFast} AS "flowFailFast", ${jobs.processedAt} AS "processedAt",
@@ -1991,9 +2062,11 @@ export const make = (
                   const reason = `effect-mq: flow child "${failedReport.childKey}" failed`
                   yield* tx.execute(sql`
                     WITH marked AS (${cancelPendingChildren(flowId)})
-                    UPDATE ${jobs} SET state = 'failed', finished_at = ${now},
-                      failed_reason = ${reason}, cancel_requested = FALSE, flow_pending = 0,
-                      flow_cancelled = ${jobs.flowCancelled} + (SELECT count(*)::int FROM marked)
+                    UPDATE ${jobs} SET ${col(jobs.state)} = 'failed', ${col(jobs.finishedAt)} = ${now},
+                      ${col(jobs.failedReason)} = ${reason},
+                      ${col(jobs.cancelRequested)} = FALSE,
+                      ${col(jobs.flowPending)} = 0,
+                      ${col(jobs.flowCancelled)} = ${jobs.flowCancelled} + (SELECT count(*)::int FROM marked)
                     WHERE ${jobs.id} = ${flowId}
                   `)
                   yield* insertAttempt(tx, flowId, "failed", parent.processedAt, now, undefined)
@@ -2010,7 +2083,10 @@ export const make = (
                   // All children settled: the parent resumes runnable, phase
                   // collect, settled at the flow's last applied report.
                   yield* tx.execute(sql`
-                    UPDATE ${jobs} SET state = 'waiting', run_at = ${now}, seq = ${seqExpr}
+                    UPDATE ${jobs} SET
+                      ${col(jobs.state)} = 'waiting',
+                      ${col(jobs.runAt)} = ${now},
+                      ${col(jobs.seq)} = ${seqExpr}
                     WHERE ${jobs.id} = ${flowId}
                   `)
                   wakeQueues.push(JobStore.QueueName(parent.queue))
@@ -2138,20 +2214,20 @@ export const make = (
           // a full page rotates across sweeps instead of pinning its head.
           // SKIP LOCKED: rows a concurrent report/settle holds are its
           // business, and never waiting means this statement cannot deadlock.
-          // The raw column names are safe: only table names vary across
-          // factory instances. RETURNING order is unspecified — sorted below.
+          // The aliases need bare names (see `col`); `due` renames them back to
+          // fixed ones. RETURNING order is unspecified — sorted below.
           const reconcileRows = rowsOf(yield* db.execute<SweepRow>(sql`
             WITH due AS (
-              SELECT c.flow_id, c.child_key
+              SELECT c.${col(flowChildren.flowId)} AS flow_id, c.${col(flowChildren.childKey)} AS child_key
               FROM ${flowChildren} c
-              JOIN ${jobs} j ON j.id = c.flow_id
-              WHERE c.status = 'pending' AND c.pending_since <= ${threshold}
-                AND j.state = 'waiting-children'
-              ORDER BY c.flow_id, c.child_key
+              JOIN ${jobs} j ON j.${col(jobs.id)} = c.${col(flowChildren.flowId)}
+              WHERE c.${col(flowChildren.status)} = 'pending' AND c.${col(flowChildren.pendingSince)} <= ${threshold}
+                AND j.${col(jobs.state)} = 'waiting-children'
+              ORDER BY c.${col(flowChildren.flowId)}, c.${col(flowChildren.childKey)}
               LIMIT ${limit}
               FOR UPDATE OF c SKIP LOCKED
             )
-            UPDATE ${flowChildren} SET pending_since = ${now}
+            UPDATE ${flowChildren} SET ${col(flowChildren.pendingSince)} = ${now}
             FROM due
             WHERE ${flowChildren.flowId} = due.flow_id AND ${flowChildren.childKey} = due.child_key
             RETURNING ${flowChildren.flowId} AS "flowId", ${flowChildren.childKey} AS "childKey",
@@ -2216,7 +2292,7 @@ export const make = (
         childKeys.length === 0
           ? Effect.void
           : db.execute(sql`
-            UPDATE ${flowChildren} SET cascaded = TRUE
+            UPDATE ${flowChildren} SET ${col(flowChildren.cascaded)} = TRUE
             WHERE ${flowChildren.flowId} = ${flowId}
               AND ${flowChildren.childKey} = ANY(${sql.param([...childKeys])})
           `).pipe(
